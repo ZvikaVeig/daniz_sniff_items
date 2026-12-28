@@ -7,6 +7,7 @@ import { crm } from "../services/crm";
 import { isMonitoringPaused, saveLastScan } from "../services/monitoring";
 import { sendMessage, sendPhoto } from "../services/telegram";
 import { itemLines } from "../services/format";
+import { getBotSettings, inQuietHours, rememberBotSettings } from "../services/botSettings";
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const DAY = 24 * 3600 * 1000;
@@ -86,12 +87,14 @@ async function scanStore(store: Store, deep: boolean): Promise<StoreResult> {
 
   // to the CRM in small parts; an item is marked as seen only after the CRM saved it (else it is sent again next time)
   const now = new Date().toISOString();
+  const bot = await getBotSettings();
   const alerts: any[] = [];
   for (let i = 0; i < toSend.length; i += 20) {
     const part = toSend.slice(i, i + 20);
     let data: any;
     try {
       data = await crm("ingest", { store: store.code, products: part });
+      rememberBotSettings(data.bot);
     } catch (e) {
       r.ok = false;
       r.error = (e as Error).message;
@@ -107,7 +110,7 @@ async function scanStore(store: Store, deep: boolean): Promise<StoreResult> {
       });
       const kept = x.status === "created" || x.status === "existed";
       if (x.status === "created") r.created++;
-      if (kept && x.score != null && x.score >= config.goodScore) r.good++;
+      if (kept && x.score != null && x.score >= bot.good_score) r.good++;
       if (kept) r.known++; // the CRM keeps only models Danni already sold (and items matching her names)
       if (kept && hits.length && !firstRun) alerts.push(x);
     }
@@ -116,21 +119,26 @@ async function scanStore(store: Store, deep: boolean): Promise<StoreResult> {
   }
   if (firstRun && r.ok) setAppSetting(`initialized_${store.code}`, new Date().toISOString());
 
-  // 🔔 one message per item that matched one of Danni's names
-  for (const x of alerts) {
+  // The switch / settings can change during a long scan - read them again before sending anything
+  const live = await getBotSettings();
+  // 🔔 one message per item that matched one of Danni's names (not when the bot is off or in quiet hours)
+  const sendWatch = live.enabled && live.watch_alerts && !inQuietHours(live);
+  if (!sendWatch && alerts.length) console.log(`[alert] ${alerts.length} watch alerts NOT sent (bot off / alerts off / quiet hours)`);
+  for (const x of sendWatch ? alerts : []) {
     const caption = [`🔔 מצאתי פריט שחיפשת: ${(x.watch_hits || []).join(", ")}`, "", ...itemLines({ ...x, profit: x.expected_profit }), "", x.url].join("\n");
     await sendPhoto(x.image_url || null, caption).catch((e) => console.error("[alert]", e));
     r.watch_alerts++;
   }
 
   // 📦 every 20 new items of a store (counted across runs)
-  if (!firstRun && r.new_items > 0) {
+  // While the bot / this message is off nothing is counted, so turning it back on does not send an old burst
+  if (!firstRun && r.new_items > 0 && live.enabled && live.batch_alerts) {
     const c = addToCounter(store.code, r.new_items, r.good, r.known);
-    if (c.count >= config.batchAlertSize) {
+    if (c.count >= live.batch_size) {
       await sendMessage([
         `📦 עלו ${c.count} פריטים חדשים ב${storeName(store.code)}`,
         `👜 מדגמים שכבר מכרת: ${c.known}`,
-        `⭐ מוצלחים (ציון ${config.goodScore} ומעלה): ${c.good}`,
+        `⭐ מוצלחים (ציון ${live.good_score} ומעלה): ${c.good}`,
         "",
         "כל הפריטים מחכים לך בדף הקניין:",
         config.crmBuyerPageUrl,
@@ -157,7 +165,7 @@ export async function runScan(options?: { force?: boolean; deep?: boolean }) {
       await crm("report", { store: store.code, result: r }).catch((e) => console.error("[report]", (e as Error).message));
     }
     saveLastScan(results);
-    if (!getAppSetting("started_message") && results.some((x) => x.first_run && x.ok)) {
+    if (!getAppSetting("started_message") && results.some((x) => x.first_run && x.ok) && (await getBotSettings()).enabled) {
       setAppSetting("started_message", "1");
       await sendMessage([
         "היי דני 💖 הקניין שלך התחיל לעבוד!",
