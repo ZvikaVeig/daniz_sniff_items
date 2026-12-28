@@ -8,6 +8,7 @@ import { buildDailyDigestMessage, sendDailyDigest } from "./cron/dailyDigest";
 import { runScan } from "./cron/scan";
 import { getAppSetting, legacyWatchWords, setAppSetting } from "./services/db";
 import { crm } from "./services/crm";
+import { getBotSettings } from "./services/botSettings";
 import { STORES } from "./stores";
 
 // Daniz buyer scanner: every 10 minutes reads the suppliers' new items, sends them to the CRM (the Buyer page),
@@ -46,13 +47,13 @@ app.get("/api/probe", authMiddleware, async (_req, res) => {
   res.json(out);
 });
 
-app.get("/api/digest-preview", authMiddleware, (_req, res) => {
-  res.type("text/plain").send(buildDailyDigestMessage());
+app.get("/api/digest-preview", authMiddleware, async (_req, res) => {
+  res.type("text/plain").send(buildDailyDigestMessage(await getBotSettings()));
 });
 
 app.post("/api/digest-send", authMiddleware, async (_req, res) => {
   try {
-    await sendDailyDigest();
+    await sendDailyDigest(true); // explicit manual call: sends even if the bot is off
     res.json({ ok: true });
   } catch (e) {
     res.status(500).json({ error: (e as Error).message });
